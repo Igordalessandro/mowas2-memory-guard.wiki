@@ -21,9 +21,9 @@ refuses VAC-secured hosting and joining while the custom DLL is loaded.
 | --- | --- | --- |
 | Stable GitHub “Latest” | `v2.4.2` | Rollback build with the unsafe Steam matchmaking interception removed |
 | Experimental branch | `experimental/allocator-diagnostics-v2.5` | Development and field diagnostics |
-| Current prerelease | `v2.5.0-experimental.8` | Failure-only second-chance reserve for heavy mods, retaining experimental.7 long-path support |
-| Experimental.8 source commit | `a5f5a05ecf7b6c5bcf307fc721bcfd4caebcdee9` | Tag and release asset source |
-| Experimental.8 DLL SHA-256 | `8d032fd3b4cf0d2d18f1cc2eca87fd5bfaae687d2471abee56551b17e6c2a92d` | Verify the published `dbghelp.dll` |
+| Current prerelease | `v2.5.0-experimental.9` | Recovery concurrency, accurate sampling, compatibility and crash-evidence repairs |
+| Experimental.9 source commit | `0b1bddaf054dbb1699e9f98a6df8238bb005a79f` | Tag and release asset source |
+| Experimental.9 DLL SHA-256 | `8e4c57d4ce260f3714da47d0e3b2e3f20f121f66ee66251f48cb701f288b8026` | Verify the published `dbghelp.dll` |
 
 Do not make a prerelease the stable “Latest” release accidentally. The stable
 track remains `v2.4.2` until a maintainer deliberately promotes a newer build.
@@ -167,6 +167,35 @@ Important field finding: one three-hour session recorded roughly 1.487 billion
 allocation calls. That was why diagnostic totals moved to aligned 64-bit
 atomic counters. It was a diagnostics-overflow risk, not proof that the game
 retained 1.487 billion live allocations.
+
+### Experimental.9 review repairs
+
+The full evidence and implementation record is
+[`docs/REVIEW-2026-10-20.md`](https://github.com/Igordalessandro/mowas2-memory-guard/blob/v2.5.0-experimental.9/docs/REVIEW-2026-10-20.md).
+
+Experimental.9 preserves the 8/8/48/32 MiB policy while serializing recovery
+release, retry ownership and rearm publication. A competing release cannot
+lose its retry metadata when another thread finishes publishing a replacement
+reserve. The production portable state helper has a coordinated concurrency
+regression; Windows uses an SRW lock for the same transitions.
+
+The allocator observer no longer spends VA reserves on invalid parameters or
+operations that cannot benefit from a new address range. Resource-exhaustion
+errors are still recorded even when a reserve retry is inapplicable. Wrappers
+preserve native error codes. Sample records are detached before native
+free/realloc allows address reuse and restored if the operation fails. Global
+sampled-live totals remain active after site registration fills; a per-thread
+cache and at-most-16-slot saturated lookups keep existing hot sites current.
+Rankings remain partial sampling evidence, not proof of ownership or a leak.
+
+File wrappers now also handle short relative inputs in long working directories
+and preserve UNC share roots. They retain native error codes after path
+cleanup, including successful `CreateFile` status. Repeated failed long-path
+probes have bounded logging instead of writing every event to disk.
+
+The worker preloads real dbghelp forwarding targets while memory is healthy.
+If a temporary system copy is already mapped by another process, its complete
+contents must match the current system DLL before it can be reused.
 
 ## Long-path compatibility (since experimental.7)
 
@@ -316,6 +345,18 @@ events so a later reserve transition cannot erase it. When requesting a field
 report, also ask for active mods, map and unit settings, last action, and
 whether the game showed a dialog or silently returned to the desktop.
 
+Since experimental.9, startup first preserves `DLL Crash Report.txt` as
+`DLL Crash Report.previous.txt`. The formatter keeps whole ASCII lines,
+prioritizing session, crash, allocation failure and memory data. Optional fields
+can be omitted with `omitted=optional_fields`; use the detailed log for the
+rest.
+
+The exception filter writes a minimal `DLL Emergency Crash.txt` before normal
+formatting. If another thread holds the logger lock, the handler skips regular
+logging and still chains the game's previous exception filter. This file also
+has one `.previous.txt` backup. If a backup fails, the original is not
+truncated. Engine-handled termination may never reach this exception filter.
+
 ### Reading memory reports
 
 - High physical RAM does not imply free x86 virtual address space.
@@ -347,7 +388,7 @@ Use the official llvm-mingw archive and point the script at its extracted root:
 LLVM_MINGW_ROOT=/path/to/llvm-mingw ./build-linux.sh
 ```
 
-Experimental.8 was built with the official `20261006` UCRT Ubuntu 22.04 x86_64
+Experimental.9 was built with the official `20261006` UCRT Ubuntu 22.04 x86_64
 archive from `mstorsjo/llvm-mingw`. Archive SHA-256:
 
 ```text
@@ -356,6 +397,19 @@ archive from `mstorsjo/llvm-mingw`. Archive SHA-256:
 
 The build script recursively compiles every `src/**/*.cpp`, links a 32-bit
 DLL, strips it, prints its export table, and writes `dist/dbghelp.dll`.
+
+Set `MOWAS2_BUILD_DIR` and `MOWAS2_DIST_DIR` for separate development outputs.
+Run `bash tests/run-native.sh` on Linux; set `MOWAS2_TEST_SANITIZERS=1` for
+ASan/UBSan. `tests/run-windows.ps1` runs nine i686 regression executables with
+the pinned llvm-mingw Windows toolchain. The GitHub regression workflow runs
+both platforms. These tests exercise production logic using controlled
+delegates, without game injection or Steam authentication. They do not replace
+a real RobZ/Steam/Proton compatibility session.
+
+For experimental.9, the [regression run](https://github.com/Igordalessandro/mowas2-memory-guard/actions/runs/39387404224)
+passed sanitized Linux tests and executed all nine Windows x86 regression
+executables successfully. Only documentation changed after that tested source
+commit; the tagged release includes the recorded validation result.
 
 ### Minimum validation before publishing
 
