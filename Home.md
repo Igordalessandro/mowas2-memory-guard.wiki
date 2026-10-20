@@ -21,9 +21,9 @@ refuses VAC-secured hosting and joining while the custom DLL is loaded.
 | --- | --- | --- |
 | Stable GitHub “Latest” | `v2.4.2` | Rollback build with the unsafe Steam matchmaking interception removed |
 | Experimental branch | `experimental/allocator-diagnostics-v2.5` | Development and field diagnostics |
-| Current prerelease | `v2.5.0-experimental.7` | Experimental.6 memory policy plus multiplayer long-path compatibility |
-| Experimental.7 source commit | `f458d4d4884c6e6eaf4a68f97c61937a3f672865` | Tag and release asset source |
-| Experimental.7 DLL SHA-256 | `4e344b2ef929584c441e8c99a3b9e378713be12f60f419a8b6c12c1c3c2756ad` | Verify the published `dbghelp.dll` |
+| Current prerelease | `v2.5.0-experimental.8` | Failure-only second-chance reserve for heavy mods, retaining experimental.7 long-path support |
+| Experimental.8 source commit | `a5f5a05ecf7b6c5bcf307fc721bcfd4caebcdee9` | Tag and release asset source |
+| Experimental.8 DLL SHA-256 | `8d032fd3b4cf0d2d18f1cc2eca87fd5bfaae687d2471abee56551b17e6c2a92d` | Verify the published `dbghelp.dll` |
 
 Do not make a prerelease the stable “Latest” release accidentally. The stable
 track remains `v2.4.2` until a maintainer deliberately promotes a newer build.
@@ -107,13 +107,14 @@ request.
 
 ### Emergency address-space reserves
 
-Experimental v2.5 reserves, but does not commit, three virtual-address ranges:
+Experimental.8 reserves, but does not commit, four virtual-address ranges:
 
 | Stage | Size | Current role |
 | --- | ---: | --- |
 | Primary | 8 MiB | First pressure relief; can be re-armed after sustained recovery |
 | Critical | 8 MiB | Lower-threshold pressure relief |
 | Final | 48 MiB contiguous | Held for a known large request or an observed allocation failure |
+| Recovery | 32 MiB contiguous | Failure-only second chance; never released by large-request preflight |
 
 Experimental.6 changed the final policy after a native-Windows RobZ report.
 That report had 37 MiB total VA free, a largest hole below 1 MiB, and a maximum
@@ -121,6 +122,23 @@ request near 33 MiB. Releasing the final block merely because general pressure
 was high let small allocations fragment it before the large request arrived.
 The final 48 MiB block is therefore protected from ordinary small-allocation
 churn.
+
+Experimental.8 follows a later report from the same heavy-mod scenario. The
+earlier roughly 33 MiB request had already consumed the final reserve. A later
+16,777,235-byte `HeapAlloc` backing request then failed with 55 MiB total VA
+free but a largest hole of only 4 MiB. Committed, reserved, and free regions
+accounted for about 4,094 MiB, confirming genuine x86 address-space exhaustion
+and fragmentation rather than a shortage of physical RAM.
+
+The recovery stage exists to preserve one more contiguous opportunity after
+the large-request stage is consumed. Failure handling releases at most one
+stage and retries the identical allocation before advancing. If releasing the
+recovery stage makes the retry succeed, the same thread authorizes an attempt
+to reserve a new 8–32 MiB recovery block from the largest remaining hole while
+leaving at least 8 MiB unreserved. A failed retry does not authorize re-arming.
+The owner-thread/state gate prevents the monitor or another allocator thread
+from reserving the newly freed space before the original retry outcome is
+known.
 
 The guard can recover a request only if releasing reserve space produces a
 large-enough contiguous region. It cannot increase the x86 address space,
@@ -137,17 +155,20 @@ The profiler patches only the game executable’s imports for:
 - `VirtualAlloc`
 - `VirtualFree`
 
-It retains the original allocators and retries a failed request once after
-releasing eligible reserve space. Sampling tables, per-heap records, call-site
-records, and the 256-entry flight recorder use fixed static storage so
-diagnostics do not begin allocating heavily while the game is under pressure.
+It retains the original allocators. On failure, it releases one eligible
+reserve stage and retries the identical request, advancing to another stage
+only if that retry also fails. Reports record released MiB, retry count, and
+whether recovery succeeded or no retry was possible. Sampling tables,
+per-heap records, call-site records, and the 256-entry flight recorder use
+fixed static storage so diagnostics do not begin allocating heavily while the
+game is under pressure.
 
 Important field finding: one three-hour session recorded roughly 1.487 billion
 allocation calls. That was why diagnostic totals moved to aligned 64-bit
 atomic counters. It was a diagnostics-overflow risk, not proof that the game
 retained 1.487 billion live allocations.
 
-## Experimental.7 long-path compatibility
+## Long-path compatibility (since experimental.7)
 
 ### Reported symptom
 
@@ -326,7 +347,7 @@ Use the official llvm-mingw archive and point the script at its extracted root:
 LLVM_MINGW_ROOT=/path/to/llvm-mingw ./build-linux.sh
 ```
 
-Experimental.7 was built with the official `20261006` UCRT Ubuntu 22.04 x86_64
+Experimental.8 was built with the official `20261006` UCRT Ubuntu 22.04 x86_64
 archive from `mstorsjo/llvm-mingw`. Archive SHA-256:
 
 ```text
@@ -393,7 +414,8 @@ repository selection can query the wrong project.
 
 ### Long-path report persists
 
-1. Reproduce with experimental.7 and collect the matching detailed log.
+1. Reproduce with the current experimental build and collect the matching
+   detailed log.
 2. Classify it using the three `LONG PATH` cases above.
 3. If Windows calls succeed, compare the exact active-mod list and resource
    ordering on every peer.
@@ -408,11 +430,12 @@ repository selection can query the wrong project.
 
 1. Collect the 900-byte report and newest detailed log.
 2. Compare the failed request with `largest`, not only total `free` VA.
-3. Determine whether the final 48 MiB reserve was still held immediately
-   before the request.
-4. Use flight-recorder and engine-sample RVAs to identify the ownership path.
-5. Separate a leak, long-lived content, and fragmentation hypotheses.
-6. Treat allocator replacement, address-window schemes, or a true x64 port as
+3. Determine which reserve stages were held and which stage each retry
+   released. Experimental.8 reports released MiB and retry count.
+4. If recovery was used, determine whether it re-armed and at what size.
+5. Use flight-recorder and engine-sample RVAs to identify the ownership path.
+6. Separate a leak, long-lived content, and fragmentation hypotheses.
+7. Treat allocator replacement, address-window schemes, or a true x64 port as
    separate research projects; none can make existing 32-bit pointers address
    arbitrary 64-bit memory without extensive engine changes.
 
