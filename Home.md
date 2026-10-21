@@ -21,9 +21,9 @@ refuses VAC-secured hosting and joining while the custom DLL is loaded.
 | --- | --- | --- |
 | Stable GitHub “Latest” | `v2.4.2` | Rollback build with the unsafe Steam matchmaking interception removed |
 | Experimental branch | `experimental/allocator-diagnostics-v2.5` | Development and field diagnostics |
-| Current prerelease | `v2.5.0-experimental.9` | Recovery concurrency, accurate sampling, compatibility and crash-evidence repairs |
-| Experimental.9 source commit | `0b1bddaf054dbb1699e9f98a6df8238bb005a79f` | Tag and release asset source |
-| Experimental.9 DLL SHA-256 | `8e4c57d4ce260f3714da47d0e3b2e3f20f121f66ee66251f48cb701f288b8026` | Verify the published `dbghelp.dll` |
+| Current prerelease | `v2.5.0-experimental.10` | Exact release attribution, fresh failure snapshots, separate large history and aligned hole counts |
+| Experimental.10 source commit | `6ea7f0968c37198587cf718cddccbe729ed65210` | Tag and release asset source |
+| Experimental.10 DLL SHA-256 | `4b142c4ca7cf42dab7f5d91c0776585951d9b1cb28899e686d015f69cd26583e` | Verify the published `dbghelp.dll` |
 
 Do not make a prerelease the stable “Latest” release accidentally. The stable
 track remains `v2.4.2` until a maintainer deliberately promotes a newer build.
@@ -124,7 +124,7 @@ The final 48 MiB block is therefore protected from ordinary small-allocation
 churn.
 
 Experimental.8 follows a later report from the same heavy-mod scenario. The
-earlier roughly 33 MiB request had already consumed the final reserve. A later
+final reserve had already been released for a large request. A later
 16,777,235-byte `HeapAlloc` backing request then failed with 55 MiB total VA
 free but a largest hole of only 4 MiB. Committed, reserved, and free regions
 accounted for about 4,094 MiB, confirming genuine x86 address-space exhaustion
@@ -196,6 +196,42 @@ probes have bounded logging instead of writing every event to disk.
 The worker preloads real dbghelp forwarding targets while memory is healthy.
 If a temporary system copy is already mapped by another process, its complete
 contents must match the current system DLL before it can be reused.
+
+### Experimental.10 diagnostic experiment
+
+The [diagnostic guide](https://github.com/Igordalessandro/mowas2-memory-guard/blob/v2.5.0-experimental.10/docs/EXPERIMENTAL-10-Diagnostics.md)
+documents the new fields, tests and limitations. Allocation policy remains
+experimental.9's. This build adds evidence rather than new claims about
+reclaiming engine memory or lifting the x86 address limit.
+
+The full experimental.6/PID 105424 log shows final reserve release about
+3 minutes 19 seconds before failure. A 64 MiB free region near the old reserve
+address persisted for over a minute after release. A successful 10.3 MiB
+allocation was recorded on the same thread 78 tick milliseconds before the
+16 MiB failure. This refines the earlier theory: the maximum 33 MiB request
+was not proven to have immediately consumed the reserve.
+
+- `MEM GUARD PREFLIGHT` records the exact triggering engine request, caller,
+  thread/tick, stage and before/after VA measurements for every actual
+  preflight release, including a rearmed primary stage.
+- `MEM FAILURE SNAPSHOT` walks process VA before reserve release/retry and
+  after actual retry results, with `phase=initial/retry_ok/retry_failed`.
+  `complete=0` marks an incomplete walk; concurrent threads can change memory
+  during any scan, so these are not atomic map transactions.
+- `MEM HOLES` and failure snapshots count aligned regions fitting one
+  4/8/16/32 MiB reservation. Counts overlap; a 32 MiB hole contributes to all
+  four. They neither add together nor guarantee an allocation will succeed.
+- `ALLOC LARGE HISTORY` retains 32 requests of at least 1 MiB and dumps the
+  newest 16 at detailed summaries/failures. Tiny pressure events cannot evict
+  this ring. Native and enclosing-engine records can represent the same
+  logical operation; do not sum them as independent ownership. Recording
+  happens after completion/retries, not at request start.
+
+The large history uses fixed storage and copies a bounded snapshot under a
+short lock before logging outside it. No per-large-request disk output or new
+small-request VA scan is added. Failure-time measurements are pinned in the
+compact `mem_fail` field; later periodic measurements remain in the full log.
+No reports are uploaded automatically.
 
 ## Long-path compatibility (since experimental.7)
 
@@ -388,7 +424,7 @@ Use the official llvm-mingw archive and point the script at its extracted root:
 LLVM_MINGW_ROOT=/path/to/llvm-mingw ./build-linux.sh
 ```
 
-Experimental.9 was built with the official `20261006` UCRT Ubuntu 22.04 x86_64
+Experimental.10 was built with the official `20261006` UCRT Ubuntu 22.04 x86_64
 archive from `mstorsjo/llvm-mingw`. Archive SHA-256:
 
 ```text
@@ -400,14 +436,15 @@ DLL, strips it, prints its export table, and writes `dist/dbghelp.dll`.
 
 Set `MOWAS2_BUILD_DIR` and `MOWAS2_DIST_DIR` for separate development outputs.
 Run `bash tests/run-native.sh` on Linux; set `MOWAS2_TEST_SANITIZERS=1` for
-ASan/UBSan. `tests/run-windows.ps1` runs nine i686 regression executables with
+ASan/UBSan. `tests/run-windows.ps1` runs 13 i686 regression executables with
 the pinned llvm-mingw Windows toolchain. The GitHub regression workflow runs
-both platforms. These tests exercise production logic using controlled
+both platforms. Five portable suites cover recovery state, reports, retry
+policy, aligned fit counts and large-history concurrency. These tests use controlled
 delegates, without game injection or Steam authentication. They do not replace
 a real RobZ/Steam/Proton compatibility session.
 
-For experimental.9, the [regression run](https://github.com/Igordalessandro/mowas2-memory-guard/actions/runs/39387404224)
-passed sanitized Linux tests and executed all nine Windows x86 regression
+For experimental.10, the [regression run](https://github.com/Igordalessandro/mowas2-memory-guard/actions/runs/39527019786)
+passed all five portable Linux sanitizer suites and all 13 Windows x86 regression
 executables successfully. Only documentation changed after that tested source
 commit; the tagged release includes the recorded validation result.
 
@@ -504,6 +541,9 @@ repository selection can query the wrong project.
 | Emergency reserves | `src/orchestration/memory_guard.cpp` |
 | Engine allocation wrappers | `src/orchestration/engine_alloc.cpp` |
 | Allocator telemetry | `src/diagnostics/allocator_profiler.cpp` |
+| Aligned free-hole counts | `src/diagnostics/address_space_stats.h` |
+| Separate large-allocation history | `src/diagnostics/large_allocation_history.h` |
+| Experimental.10 fields and test guide | `docs/EXPERIMENTAL-10-Diagnostics.md` |
 | Crash capture | `src/diagnostics/crash_report.cpp` |
 | Long-path compatibility | `src/compat/long_path_guard.cpp` |
 | VAC host refusal | `src/safety/vac_host_guard.cpp` |
